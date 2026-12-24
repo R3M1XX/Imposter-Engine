@@ -5,6 +5,11 @@
 #include <cmath>
 #include <vector>
 #include <algorithm>
+using GenQueriesFn=void(*)(int,unsigned int*);
+using BeginQueryFn=void(*)(unsigned int,unsigned int);
+using EndQueryFn=void(*)(unsigned int);
+using GetQueryivFn=void(*)(unsigned int,unsigned int,int*);
+using GetQueryui64vFn=void(*)(unsigned int,unsigned int,unsigned long long*);
 
 const int RES = 512, GRASS_RES = 276, YAWS = 32, PITCHES = 19;   // 11.25 x 10 degree steps, pitch -90..+90
 const float WORLD = 1024, STEP = 4, TREE_H = 12;
@@ -54,6 +59,11 @@ void main(){ vec4 c=texture(texture0,uv)*colDiffuse*col; if(c.a<0.4) discard;
   if(useShadow==1) l=0.42+(0.35+0.5*diff)*sunlit();
   if(isGrass==1 && useShadow==1)          // soft shadows, slightly darker roots
     l=(0.38+(0.25+0.3*diff)*sunlit())*mix(0.8,1.0,smoothstep(span.x,mix(span.x,span.y,0.8),wp.y))*0.82;
+  if(isGrass==0) {
+    float lum=dot(c.rgb,vec3(0.299,0.587,0.114));
+    c.rgb=mix(vec3(lum),c.rgb,0.75);
+    c.rgb*=vec3(1.08,1.02,0.82);
+  }
   if(isGrass==1) {
     c.rgb *= vec3(1.12, 1.0, 0.80);
     c.rgb = mix(c.rgb, vec3(0.36, 0.25, 0.10), 0.07);
@@ -61,24 +71,54 @@ void main(){ vec4 c=texture(texture0,uv)*colDiffuse*col; if(c.a<0.4) discard;
   o=vec4(c.rgb*l,1.0); })";
 
 const char* GROUND_FS = R"(#version 330
+#extension GL_ARB_texture_gather : enable
 in vec3 n; in vec3 wp;
 uniform vec3 cam;
 uniform sampler2D shadowTex, grassAtlas;
-uniform float grassTileSize;
+uniform float grassTileSize, time;
 out vec4 o;
 const vec3 SUN=normalize(vec3(0.4,0.8,0.3));
+float cloudHash(ivec2 p){
+  uint h=uint(p.x)*374761393u+uint(p.y)*668265263u;
+  h=(h^(h>>13))*1274126177u; h^=h>>16; return float(h&65535u)/65535.0;
+}
+float cloudValue(vec2 p){
+  ivec2 i=ivec2(floor(p)); vec2 f=fract(p); f=f*f*(3.0-2.0*f);
+  return mix(mix(cloudHash(i),cloudHash(i+ivec2(1,0)),f.x),
+             mix(cloudHash(i+ivec2(0,1)),cloudHash(i+ivec2(1,1)),f.x),f.y);
+}
+float cloudShadow(vec3 wp,float time){
+  vec2 p=(wp.xz+(SUN.xz/SUN.y)*(1100.0-wp.y)-time*vec2(24.0,6.9))/900.0;
+  float n=0.60*cloudValue(p)+0.28*cloudValue(p*2.0+vec2(7,3))+0.12*cloudValue(p*4.0+vec2(11,19));
+  const float CLOUD_SHADOW_STRENGTH=0.22;
+  return 1.0-CLOUD_SHADOW_STRENGTH*smoothstep(0.42,0.72,n);
+}
 float shade(vec3 p,float ref){
   vec2 q=(p.xz-SUN.xz/SUN.y*p.y)/1120.0+0.5;
   vec2 texel=1.0/vec2(textureSize(shadowTex,0));
-  float s=0.0, total=0.0;
+  float s=0.0,total=0.0;
+#if defined(GL_ARB_texture_gather)
+  vec2 base=(floor(q/texel)+0.5)*texel;
+  const ivec2 offsets[4]=ivec2[4](ivec2(0,0),ivec2(7,0),ivec2(0,7),ivec2(7,7));
+  for(int y=-3;y<=3;y+=2) for(int x=-3;x<=3;x+=2){
+    vec4 raw=textureGatherOffsets(shadowTex,base+vec2(x,y)*texel*7.0,offsets,0);
+    for(int j=0;j<2;j++) for(int i=0;i<2;i++){
+      int tx=x+i, ty=y+j;
+      if(tx>3 || ty>3) continue;
+      float w=exp(-0.22*float(tx*tx+ty*ty));
+      float depth=1000.0-2000.0*raw[i+2*j];
+      s+=w*smoothstep(ref-0.8,ref+0.8,depth); total+=w;
+    }
+  }
+#else
   for(int y=-3;y<=3;y++) for(int x=-3;x<=3;x++){
     float w=exp(-0.22*float(x*x+y*y));
     float depth=1000.0-2000.0*texture(shadowTex,q+vec2(x,y)*texel*7.0).r;
     s+=w*smoothstep(ref-0.8,ref+0.8,depth); total+=w;
   }
+#endif
   return s/total;
-}
-vec3 tileHash(vec2 p){
+}vec3 tileHash(vec2 p){
   vec3 q=fract(vec3(p.xyx)*vec3(0.1031,0.1030,0.0973));
   q+=dot(q,q.yxz+33.33); return fract((q.xxy+q.yxx)*q.zyx);
 }
@@ -96,8 +136,12 @@ vec4 grassTile(vec2 p,vec2 cell,float tileSize,float lod){
   vec2 atlasUV=(vec2(0.0,18.0)+clamp(uv,0.008,0.992))/vec2(32.0,19.0);
   return textureLod(grassAtlas,atlasUV,lod)*window;
 }
-void main(){
-  gl_FragDepth=log2(1.0+1.0/gl_FragCoord.w)/log2(3001.0);
+float terrainNoise(vec2 p){
+  vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
+  return mix(mix(tileHash(i).x,tileHash(i+vec2(1,0)).x,f.x),
+             mix(tileHash(i+vec2(0,1)).x,tileHash(i+vec2(1,1)).x,f.x),f.y);
+}void main(){
+  // LOGDEPTH-OFF: gl_FragDepth=log2(1.0+1.0/gl_FragCoord.w)/log2(3001.0);
   float d=distance(cam,wp);
   float tileSize=max(grassTileSize,0.01);
   float footprint=max(length(dFdx(wp.xz)),length(dFdy(wp.xz)));
@@ -112,10 +156,21 @@ void main(){
   vec3 blades=tex.rgb/max(tex.a,0.0001);
   float cover=smoothstep(0.015,0.55,tex.a);
   vec3 c=mix(base,blades,cover);
+  const float dryPatchStrength=0.45;
+  float dryNoise=0.70*terrainNoise(wp.xz*0.008)+0.30*terrainNoise(wp.xz*0.03);
+  float dry=smoothstep(0.43,0.72,dryNoise)*dryPatchStrength;
+  c=mix(c,vec3(0.38,0.34,0.14),dry);
   float distant=smoothstep(tileSize/24.0,tileSize/5.0,footprint);
   c=mix(c,vec3(0.23,0.31,0.085),distant*0.85);
+  const float slopeDirtStrength=0.55;
+  float slope=1.0-smoothstep(0.75,0.92,normalize(n).y);
+  c=mix(c,vec3(0.30,0.26,0.20),slope*slopeDirtStrength);
+  float canopy=shade(wp,dot(wp,SUN)+0.25);
+  const float canopySoilStrength=0.60;
+  c=mix(c,vec3(0.16,0.12,0.07),canopy*canopySoilStrength);
   c*=0.45+0.65*max(dot(normalize(n),SUN),0.0);
-  c*=1.0-0.55*shade(wp,dot(wp,SUN)+0.25);
+  c*=1.0-0.55*canopy;
+  c*=cloudShadow(wp,time);
   o=vec4(mix(c,vec3(0.62,0.75,0.88),1.0-exp(-d*d/310000.0)),1.0);
 })";
 // The quad faces the camera. The 4 surrounding captured views are reprojected onto it and blended.
@@ -143,7 +198,12 @@ float groveNoise(vec2 p){
 void main(){
   vec2 q[6]=vec2[](vec2(-1,-1),vec2(1,-1),vec2(1,1),vec2(-1,-1),vec2(1,1),vec2(-1,1));
   vec2 k=q[gl_VertexID];
-  vec3 c=inst.xyz+vec3(0,centerH*inst.w,0);
+  uint hx=uint(int(floor(inst.x*2.0))+2048);
+  uint hz=uint(int(floor(inst.z*2.0))+2048);
+  uint hh=hx*374761393u+hz*668265263u;
+  hh=(hh^(hh>>13))*1274126177u; hh^=hh>>16;
+  float yStretch=(vary==0.0) ? mix(0.93,1.07,float(hh&1023u)/1023.0) : 1.0;
+  vec3 c=inst.xyz+vec3(0,centerH*inst.w*yStretch,0);
   vec3 d=rotY(shadowPass==1 ? SUN : normalize(cam-c),-turn);
   float y=atan(d.x,d.z);
   vec3 right=vec3(cos(y),0,-sin(y)); vec3 up=cross(d,right);
@@ -161,29 +221,55 @@ void main(){
   tile0=vec2(x0,y0); tile1=vec2(x1,y0+1.0); blend=vec2(fx-x0,fy-y0);
   uv0=project(off,x0,y0); uv1=project(off,x1,y0);
   uv2=project(off,x0,y0+1.0); uv3=project(off,x1,y0+1.0);
-  float fade=1.0-smoothstep(maxDist*0.55,maxDist,distance(cam,c));
+  float camDist=distance(cam,c);
+  float fade=1.0-smoothstep(maxDist*0.55,maxDist,camDist);
   if(shadowPass==1) fade=1.0;   // shrink away far off
-  wp=mix(inst.xyz,c,fade)+rotY(off,turn)*radius*inst.w*fade;
+  vec3 worldOff=rotY(off,turn)*radius*inst.w*fade;
+  worldOff.y*=yStretch;
+  wp=mix(inst.xyz,c,fade)+worldOff;
   centerD=dot(c,SUN);
   sway=0.0; baseV=0.5-0.5*centerH/radius;      // wind: rolling gusts plus a little flutter
-  if(vary>0.0 && shadowPass==0){
+  if(vary>0.0 && shadowPass!=1){
     float gust=0.6+0.4*sin(dot(inst.xz,vec2(0.031,-0.047))-time*0.7);
     sway=(0.09*sin(dot(inst.xz,vec2(0.16,0.11))-time*2.0)+0.025*sin(time*5.0+rand*6.283))*gust;
   }
   gl_Position=mvp*vec4(wp,1.0);
-  nearFade=smoothstep(nearDist*0.75,nearDist*1.25,distance(cam,c));
+  nearFade=smoothstep(nearDist*0.75,nearDist*1.25,camDist);
   if(shadowPass==1) gl_Position=vec4((wp.xz-SUN.xz/SUN.y*wp.y)/560.0,-centerD/1000.0,1.0);
   else if(nearFade<=0.0) gl_Position=vec4(2.0,2.0,2.0,1.0); })";
 
 const char* TREE_FS = R"(#version 330
+#extension GL_ARB_texture_gather : enable
 in vec2 uv0, uv1, uv2, uv3; flat in vec2 tile0, tile1, blend; flat in float bright; flat in float centerD; flat in float sway, baseV, nearFade; in vec3 wp;
-uniform sampler2D shadowTex; uniform float vary; uniform int shadowPass;
+uniform sampler2D shadowTex; uniform float vary, time; uniform int shadowPass;
 const vec3 SUN=normalize(vec3(0.4,0.8,0.3));
+float cloudHash(ivec2 p){
+  uint h=uint(p.x)*374761393u+uint(p.y)*668265263u;
+  h=(h^(h>>13))*1274126177u; h^=h>>16; return float(h&65535u)/65535.0;
+}
+float cloudValue(vec2 p){
+  ivec2 i=ivec2(floor(p)); vec2 f=fract(p); f=f*f*(3.0-2.0*f);
+  return mix(mix(cloudHash(i),cloudHash(i+ivec2(1,0)),f.x),
+             mix(cloudHash(i+ivec2(0,1)),cloudHash(i+ivec2(1,1)),f.x),f.y);
+}
+float cloudShadow(vec3 wp,float time){
+  vec2 p=(wp.xz+(SUN.xz/SUN.y)*(1100.0-wp.y)-time*vec2(24.0,6.9))/900.0;
+  float n=0.60*cloudValue(p)+0.28*cloudValue(p*2.0+vec2(7,3))+0.12*cloudValue(p*4.0+vec2(11,19));
+  const float CLOUD_SHADOW_STRENGTH=0.22;
+  return 1.0-CLOUD_SHADOW_STRENGTH*smoothstep(0.42,0.72,n);
+}
 float shade(vec3 p,float ref){
-  vec2 q=(p.xz-SUN.xz/SUN.y*p.y)/1120.0+0.5, t=vec2(0.6/8192.0,-0.6/8192.0); float s=0.0;
+  vec2 q=(p.xz-SUN.xz/SUN.y*p.y)/1120.0+0.5;
+#if defined(GL_ARB_texture_gather)
+  vec4 d=1000.0-2000.0*textureGather(shadowTex,q,0);
+  return dot(step(vec4(ref),d),vec4(0.25));
+#else
+  vec2 t=vec2(0.6/8192.0,-0.6/8192.0); float s=0.0;
   s+=step(ref,1000.0-2000.0*texture(shadowTex,q+t.xx).r); s+=step(ref,1000.0-2000.0*texture(shadowTex,q+t.xy).r);
   s+=step(ref,1000.0-2000.0*texture(shadowTex,q+t.yx).r); s+=step(ref,1000.0-2000.0*texture(shadowTex,q+t.yy).r);
-  return s*0.25; }
+  return s*0.25;
+#endif
+}
 uniform sampler2D atlas; uniform vec3 cam; uniform vec2 grid; uniform float cutoff; out vec4 o;
 vec4 view(vec2 uv,vec2 tile){
   float h=clamp((uv.y-baseV)/(1.0-baseV),0.0,1.0);
@@ -192,7 +278,7 @@ vec4 view(vec2 uv,vec2 tile){
   vec2 in2=step(vec2(0.0),uv)*step(uv,vec2(1.0));
   return c*in2.x*in2.y; }
 void main(){
-  gl_FragDepth=shadowPass==1 ? gl_FragCoord.z : log2(1.0+1.0/gl_FragCoord.w)/log2(3001.0);
+  // LOGDEPTH-OFF: gl_FragDepth=shadowPass==1 ? gl_FragCoord.z : log2(1.0+1.0/gl_FragCoord.w)/log2(3001.0);
   vec4 a=mix(view(uv0,tile0), view(uv1,vec2(tile1.x,tile0.y)), blend.x);
   vec4 b=mix(view(uv2,vec2(tile0.x,tile1.y)), view(uv3,tile1), blend.x);
   vec4 c=mix(a,b,blend.y);
@@ -200,10 +286,19 @@ void main(){
   if(shadowPass==1){ o=vec4(1.0); return; }
   float pattern=fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(0.06711056,0.00583715))));
   if(pattern>=nearFade) discard;
+  if(shadowPass==2){ o=vec4(1.0); return; }
   // Each plant only takes shade from plants nearer the sun than itself
   float lit=1.0-(vary>0.0 ? 0.4 : 0.5)*shade(wp,centerD+(vary>0.0 ? 0.3 : 1.0));
   float d=distance(cam,wp);
-  o=vec4(mix(c.rgb/c.a*bright*lit,vec3(0.62,0.75,0.88),1.0-exp(-d*d/310000.0)),1.0); })";
+  vec3 shaded=c.rgb/c.a*bright*lit*cloudShadow(wp,time);
+  if(vary>0.0){
+    const float WIND_WAVE_STRENGTH=0.065;
+    const float WIND_BREAKUP_STRENGTH=0.015;
+    float windWave=sin(dot(wp.xz,vec2(0.031,-0.047))-time*0.7);
+    float windBreakup=sin(dot(wp.xz,vec2(-0.09,0.06))-time*1.3);
+    shaded*=1.0+WIND_WAVE_STRENGTH*windWave+WIND_BREAKUP_STRENGTH*windBreakup;
+  }
+  o=vec4(mix(shaded,vec3(0.62,0.75,0.88),1.0-exp(-d*d/310000.0)),1.0); })";
 
 const char* NEAR_VS = R"(#version 330
 in vec3 vertexPosition, vertexNormal; in vec2 vertexTexCoord; in vec4 vertexColor;
@@ -218,10 +313,11 @@ void main(){
   gl_Position=mvp*vec4(vertexPosition,1.0);
 })";
 const char* NEAR_FS = R"(#version 330
+#extension GL_ARB_texture_gather : enable
 in vec2 uv; in vec3 normal, world; in vec4 color, lightClip; in float localY;
 uniform sampler2D texture0; uniform vec4 colDiffuse;
 uniform vec3 cam; uniform vec2 span; uniform int isGrass;
-uniform float farWeight, casterDepth;
+uniform float farWeight, casterDepth, time;
 uniform sampler2D shadowTex, selfShadow;
 float selfVisibility(float diff){
   vec3 p=lightClip.xyz/lightClip.w*0.5+0.5;
@@ -233,15 +329,34 @@ float selfVisibility(float diff){
   return s/9.0;
 }
 const vec3 SUN=normalize(vec3(0.4,0.8,0.3));
+float cloudHash(ivec2 p){
+  uint h=uint(p.x)*374761393u+uint(p.y)*668265263u;
+  h=(h^(h>>13))*1274126177u; h^=h>>16; return float(h&65535u)/65535.0;
+}
+float cloudValue(vec2 p){
+  ivec2 i=ivec2(floor(p)); vec2 f=fract(p); f=f*f*(3.0-2.0*f);
+  return mix(mix(cloudHash(i),cloudHash(i+ivec2(1,0)),f.x),
+             mix(cloudHash(i+ivec2(0,1)),cloudHash(i+ivec2(1,1)),f.x),f.y);
+}
+float cloudShadow(vec3 wp,float time){
+  vec2 p=(wp.xz+(SUN.xz/SUN.y)*(1100.0-wp.y)-time*vec2(24.0,6.9))/900.0;
+  float n=0.60*cloudValue(p)+0.28*cloudValue(p*2.0+vec2(7,3))+0.12*cloudValue(p*4.0+vec2(11,19));
+  const float CLOUD_SHADOW_STRENGTH=0.22;
+  return 1.0-CLOUD_SHADOW_STRENGTH*smoothstep(0.42,0.72,n);
+}
 float sceneShade(vec3 p,float ref){
   vec2 q=(p.xz-SUN.xz/SUN.y*p.y)/1120.0+0.5;
-  vec2 t=vec2(0.6/8192.0,-0.6/8192.0);
-  float s=0.0;
+#if defined(GL_ARB_texture_gather)
+  vec4 d=1000.0-2000.0*textureGather(shadowTex,q,0);
+  return dot(step(vec4(ref),d),vec4(0.25));
+#else
+  vec2 t=vec2(0.6/8192.0,-0.6/8192.0); float s=0.0;
   s+=step(ref,1000.0-2000.0*texture(shadowTex,q+t.xx).r);
   s+=step(ref,1000.0-2000.0*texture(shadowTex,q+t.xy).r);
   s+=step(ref,1000.0-2000.0*texture(shadowTex,q+t.yx).r);
   s+=step(ref,1000.0-2000.0*texture(shadowTex,q+t.yy).r);
   return s*0.25;
+#endif
 }
 out vec4 o;
 void main(){
@@ -251,6 +366,11 @@ void main(){
   if(c.a<0.4) discard;
   float diff=abs(dot(normalize(normal),normalize(vec3(0.4,0.8,0.3))));
   float light=0.72+0.28*diff;
+  if(isGrass==0) {
+    float lum=dot(c.rgb,vec3(0.299,0.587,0.114));
+    c.rgb=mix(vec3(lum),c.rgb,0.75);
+    c.rgb*=vec3(1.08,1.02,0.82);
+  }
   if(isGrass==1){
     c.rgb*=vec3(1.12,1.0,0.80);
     c.rgb=mix(c.rgb,vec3(0.36,0.25,0.10),0.07);
@@ -261,8 +381,9 @@ void main(){
   float shade=sceneShade(world,casterDepth+(isGrass==1 ? 0.3 : 1.0));
   light*=1.0-(isGrass==1 ? 0.4 : 0.5)*shade;
   float d=distance(cam,world);
+  c.rgb*=cloudShadow(world,time);
   o=vec4(mix(c.rgb*light,vec3(0.62,0.75,0.88),1.0-exp(-d*d/310000.0)),1.0);
-  gl_FragDepth=log2(1.0+1.0/gl_FragCoord.w)/log2(3001.0);
+  // LOGDEPTH-OFF: gl_FragDepth=log2(1.0+1.0/gl_FragCoord.w)/log2(3001.0);
 })";
 const char* SKY_FS = R"(#version 330
 uniform vec3 fwd, right, up, cloudCam; uniform vec2 res; uniform float time; out vec4 o;
@@ -291,16 +412,11 @@ float softUnion(float a,float b){
   float h=clamp(0.5+0.5*(a-b)/0.22,0.0,1.0);
   return mix(b,a,h)+0.22*h*(1.0-h);
 }
-float cloudDensity(vec3 q,vec3 seed){
-  // A broad base with irregular rising towers, eroded at several scales.
-  float a=hash31(seed+vec3(1,4,9)), b=hash31(seed+vec3(6,2,5));
+float cloudDensity(vec3 q,vec3 seed,float a,float b,in vec3 shape[7],int shapeCount){
   float s=1.0-length((q-vec3(0,-0.35,0))/vec3(0.76+0.30*a,0.31+0.13*b,0.65+0.30*b));
   for(int k=0;k<7;k++){
-    float n=float(k);
-    if(n>2.0+4.0*a) continue;
-    vec3 r=vec3(hash31(seed+vec3(n*3.7,2,1)),
-                hash31(seed+vec3(4,n*4.3,8)),
-                hash31(seed+vec3(9,3,n*5.1)));
+    if(k>=shapeCount) continue;
+    vec3 r=shape[k];
     vec3 c=vec3((r.x-0.5)*1.65,-0.20+r.y*(0.36+0.65*b),(r.z-0.5)*1.15);
     vec3 rad=vec3(0.25+0.39*r.y,0.30+0.57*r.x,0.27+0.38*r.z);
     s=softUnion(s,1.0-length((q-c)/rad));
@@ -327,15 +443,22 @@ void cloudVolume(vec3 ro,vec3 rd,vec3 center,vec3 scale,vec3 seed,
   float ds=(exitD-entry)/36.0;
   float jitter=hash31(vec3(gl_FragCoord.xy,17.0));
   float trans=1.0; vec3 sum=vec3(0.0);
+  vec3 ls=SUN/scale; ls.xz=rot*ls.xz;
+  float shapeA=hash31(seed+vec3(1,4,9)), shapeB=hash31(seed+vec3(6,2,5));
+  vec3 shape[7];
+  int shapeCount=int(floor(2.0+4.0*shapeA))+1;
+  for(int k=0;k<7;k++){
+    if(k>=shapeCount) continue;
+    float n=float(k);
+    shape[k]=vec3(hash31(seed+vec3(n*3.7,2,1)),hash31(seed+vec3(4,n*4.3,8)),hash31(seed+vec3(9,3,n*5.1)));
+  }
   for(int i=0;i<36;i++){
     float t=entry+(float(i)+0.25+0.5*jitter)*ds;
     vec3 p=q+v*t;
-    float den=cloudDensity(p,seed);
+    float den=cloudDensity(p,seed,shapeA,shapeB,shape,shapeCount);
     if(den>0.002){
-      vec3 ls=SUN/scale;
-      ls.xz=rot*ls.xz;
-      float optical=cloudDensity(p+ls*55.0,seed)*0.7
-                   +cloudDensity(p+ls*135.0,seed)*1.0;
+      float optical=cloudDensity(p+ls*55.0,seed,shapeA,shapeB,shape,shapeCount)*0.7
+                   +cloudDensity(p+ls*135.0,seed,shapeA,shapeB,shape,shapeCount)*1.0;
       float sunLight=exp(-optical*1.5);
       float h=smoothstep(-0.7,0.8,p.y);
       vec3 ambient=mix(vec3(0.60,0.65,0.73),vec3(0.75,0.79,0.85),h);
@@ -390,6 +513,7 @@ void main(){
     float wisps=smoothstep(0.55,0.76,streak)*0.12*smoothstep(0.04,0.20,d.y);
     c=mix(c,vec3(0.91,0.94,0.98),wisps*(1.0-opacity));
   }
+
   o=vec4(c,1.0); })";
 // Keeps only the very bright parts of the frame (drawn at half size)
 const char* BRIGHT_FS = R"(#version 330
@@ -404,7 +528,9 @@ uniform vec2 res, sunUV; uniform float sunFront;
 uniform mat4 previousVP; uniform vec3 cameraPos, cameraForward, cameraRight, cameraUp; uniform int motionBlur;
 out vec4 o;
 float linearDepth(float z){
-  return exp2(z*log2(3001.0))-1.0;
+  // LOGDEPTH-OFF: return exp2(z*log2(3001.0))-1.0;
+  float ndc=z*2.0-1.0;
+  return (2.0*0.1*3000.0)/(3000.0+0.1-ndc*(3000.0-0.1));
 }
 vec3 sceneColor(vec2 uv){
   vec3 original=texture(scene,uv).rgb;
@@ -432,13 +558,19 @@ vec3 sceneColor(vec2 uv){
   return col/total;
 }
 float disc(vec2 p,float r){ return smoothstep(r,r*0.7,length(p)); }
+const vec2 BLOOM_DIRS[8]=vec2[8](vec2(1.0,0.0),vec2(0.707105483,0.707108080),vec2(-0.00000367320510,1.0),vec2(-0.707110677,0.707102885),vec2(-1.0,-0.00000734641021),vec2(-0.707100288,-0.707113275),vec2(0.0000110196153,-1.0),vec2(0.707115872,-0.707097690));
 void main(){
   vec2 uv=gl_FragCoord.xy/res, asp=vec2(res.x/res.y,1.0);
   vec3 c=sceneColor(uv), glow=vec3(0.0);
   for(int l=1;l<=6;l++){
     vec2 px=exp2(float(l))*2.0/res;
-    for(int i=0;i<8;i++){ float a=float(i)*0.7854+float(l)*0.4;
-      glow+=textureLod(bloom,uv+vec2(cos(a),sin(a))*px*1.2,float(l)).rgb/48.0; } }
+    float a=float(l)*0.4, ca=cos(a), sa=sin(a);
+    for(int i=0;i<8;i++){
+      vec2 b=BLOOM_DIRS[i];
+      vec2 dir=vec2(ca*b.x-sa*b.y,sa*b.x+ca*b.y);
+      glow+=textureLod(bloom,uv+dir*px*1.2,float(l)).rgb/48.0;
+    }
+  }
   c+=glow*0.9;
   float vis=0.0;                                  // how much of the sun is unobstructed
   if(sunFront>0.5 && all(greaterThan(sunUV,vec2(0.0))) && all(lessThan(sunUV,vec2(1.0)))){
@@ -456,6 +588,12 @@ void main(){
     fl+=vec3(0.5,0.7,1.0)*exp(-pow((length((uv-0.5-axis)*asp)-0.32)*45.0,2.0))*0.07;
     c+=fl*vis;
   }
+  const float TONE_EXPOSURE=1.10;
+  const float TONE_SATURATION=1.05;
+  vec3 x=c*TONE_EXPOSURE;
+  c=(x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14);
+  float toneLum=dot(c,vec3(0.299,0.587,0.114));
+  c=clamp(mix(vec3(toneLum),c,TONE_SATURATION),0.0,1.0);
   o=vec4(c,1.0); })";
 
 struct Cell { int first, count; float x, z; };
@@ -593,6 +731,17 @@ static Mesh makeTerrain() {
 int main() {
     SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_VSYNC_HINT | FLAG_MSAA_4X_HINT);
     InitWindow(1600, 900, "Impostor Engine");
+    auto gpuGen=reinterpret_cast<GenQueriesFn>(rlGetProcAddress("glGenQueries"));
+    auto gpuBegin=reinterpret_cast<BeginQueryFn>(rlGetProcAddress("glBeginQuery"));
+    auto gpuEnd=reinterpret_cast<EndQueryFn>(rlGetProcAddress("glEndQuery"));
+    auto gpuGet=reinterpret_cast<GetQueryivFn>(rlGetProcAddress("glGetQueryObjectiv"));
+    auto gpuGet64=reinterpret_cast<GetQueryui64vFn>(rlGetProcAddress("glGetQueryObjectui64v"));
+    bool gpuTimerSupported=gpuGen&&gpuBegin&&gpuEnd&&gpuGet&&gpuGet64;
+    unsigned int gpuQueries[6][3]={};
+    bool gpuPending[6][3]={};
+    if(gpuTimerSupported) gpuGen(18,&gpuQueries[0][0]);
+    float gpuMs[6]={};
+    bool showGpuProfile=false; int gpuFrame=0;
     ChangeDirectory(GetApplicationDirectory());
 
     Shader capture = LoadShaderFromMemory(MESH_VS, CAPTURE_FS);
@@ -602,20 +751,31 @@ int main() {
 
     Shader sky = LoadShaderFromMemory(nullptr, SKY_FS);
     Shader bright = LoadShaderFromMemory(nullptr, BRIGHT_FS), post = LoadShaderFromMemory(nullptr, POST_FS);
+    int locTreeShadowPass=GetShaderLocation(treeSh,"shadowPass"), locTreeMvp=GetShaderLocation(treeSh,"mvp"), locTreeCam=GetShaderLocation(treeSh,"cam"), locTreeGrid=GetShaderLocation(treeSh,"grid"), locTreeTime=GetShaderLocation(treeSh,"time");
+    int locTreeMaxDist=GetShaderLocation(treeSh,"maxDist"), locTreeNearDist=GetShaderLocation(treeSh,"nearDist"), locTreeVary=GetShaderLocation(treeSh,"vary"), locTreeCutoff=GetShaderLocation(treeSh,"cutoff"), locTreeTurn=GetShaderLocation(treeSh,"turn"), locTreeRadius=GetShaderLocation(treeSh,"radius"), locTreeCenterH=GetShaderLocation(treeSh,"centerH"), locTreeShadowTex=GetShaderLocation(treeSh,"shadowTex");
+    int locGroundAtlas=GetShaderLocation(groundSh,"grassAtlas"), locGroundTile=GetShaderLocation(groundSh,"grassTileSize"), locGroundCam=GetShaderLocation(groundSh,"cam"), locGroundTime=GetShaderLocation(groundSh,"time"), locGroundShadow=GetShaderLocation(groundSh,"shadowTex");
+    int locNearTime=GetShaderLocation(nearSh,"time"), locNearShadow=GetShaderLocation(nearSh,"shadowTex"), locNearSelfShadow=GetShaderLocation(nearSh,"selfShadow"), locNearFarWeight=GetShaderLocation(nearSh,"farWeight"), locNearCasterDepth=GetShaderLocation(nearSh,"casterDepth"), locNearLightVP=GetShaderLocation(nearSh,"localLightVP"), locNearCam=GetShaderLocation(nearSh,"cam"), locNearIsGrass=GetShaderLocation(nearSh,"isGrass"), locNearSpan=GetShaderLocation(nearSh,"span");
+    int locSkyCloudCam=GetShaderLocation(sky,"cloudCam"), locSkyFwd=GetShaderLocation(sky,"fwd"), locSkyRight=GetShaderLocation(sky,"right"), locSkyUp=GetShaderLocation(sky,"up"), locSkyRes=GetShaderLocation(sky,"res"), locSkyTime=GetShaderLocation(sky,"time");
+    int locBrightRes=GetShaderLocation(bright,"res"), locBrightScene=GetShaderLocation(bright,"scene");
+    int locPostRes=GetShaderLocation(post,"res"), locPostSunUV=GetShaderLocation(post,"sunUV"), locPostSunFront=GetShaderLocation(post,"sunFront"), locPostMotionBlur=GetShaderLocation(post,"motionBlur"), locPostCameraPos=GetShaderLocation(post,"cameraPos"), locPostCameraForward=GetShaderLocation(post,"cameraForward"), locPostCameraRight=GetShaderLocation(post,"cameraRight"), locPostCameraUp=GetShaderLocation(post,"cameraUp"), locPostPreviousVP=GetShaderLocation(post,"previousVP"), locPostSceneDepth=GetShaderLocation(post,"sceneDepth"), locPostScene=GetShaderLocation(post,"scene"), locPostBloom=GetShaderLocation(post,"bloom");
     RenderTexture2D frame{}, half{};
     Matrix previousVP=MatrixIdentity();
     Vector3 previousPos{}, previousForward{};
     bool haveHistory=false;
     Species sp[3], grass[3];            // tree and grass, each at 3 rotations
-    std::vector<Species*> all = { &sp[0], &sp[1], &sp[2], &grass[0], &grass[1], &grass[2] };
+    std::vector<Species> underbrush(3), flowers(3);
+    std::vector<Species*> all = { &sp[0], &sp[1], &sp[2], &grass[0], &grass[1], &grass[2], &underbrush[0], &underbrush[1], &underbrush[2], &flowers[0], &flowers[1], &flowers[2] };
     if (!bake("tree.glb", capture, sp[0], 0) || !bake("tree.glb", capture, sp[1], 2 * PI / 3) ||
         !bake("tree.glb", capture, sp[2], 4 * PI / 3) ||
         !bake("grass.glb", capture, grass[0], 0, GRASS_RES, 1.2f) ||
         !bake("grass.glb", capture, grass[1], 2 * PI / 3, GRASS_RES, 1.2f) ||
-        !bake("grass.glb", capture, grass[2], 4 * PI / 3, GRASS_RES, 1.2f)) {
+        !bake("grass.glb", capture, grass[2], 4 * PI / 3, GRASS_RES, 1.2f) ||
+        !bake("flower.glb", capture, flowers[0], 0, GRASS_RES, 1.2f) ||
+        !bake("flower.glb", capture, flowers[1], 2 * PI / 3, GRASS_RES, 1.2f) ||
+        !bake("flower.glb", capture, flowers[2], 4 * PI / 3, GRASS_RES, 1.2f)) {
         while (!WindowShouldClose()) {
             BeginDrawing(); ClearBackground(BLACK);
-            DrawText("Could not load/bake tree.glb or grass.glb (see console)", 40, 40, 24, RED);
+            DrawText("Could not load/bake tree.glb, grass.glb, or flower.glb (see console)", 40, 40, 24, RED);
             EndDrawing();
         }
         CloseWindow();
@@ -691,7 +851,14 @@ int main() {
     };
     for(auto& s : sp) makeSelfShadow(nearTree,treeBounds,s);
     for(auto& s : grass) makeSelfShadow(nearGrass,grassBounds,s);
-    // Patches: a noise field decides where groves are
+    for(auto& s : flowers){ s.maxDist=480; s.cutoff=0.35f; s.vary=0; s.nearDist=0.01f; }
+    for(int i=0;i<3;i++){
+        underbrush[i].atlas=sp[i].atlas;
+        underbrush[i].radius=sp[i].radius; underbrush[i].centerH=sp[i].centerH;
+        underbrush[i].scale=sp[i].scale; underbrush[i].turn=sp[i].turn;
+        underbrush[i].cutoff=sp[i].cutoff; underbrush[i].maxDist=sp[i].maxDist;
+        underbrush[i].nearDist=0.01f; underbrush[i].vary=0;
+    }    // Patches: a noise field decides where groves are
     SetRandomSeed(1234);
     auto rnd = [] { return GetRandomValue(0, 10000) / 10000.0f; };
     for (float z = -WORLD / 2 + 8; z < WORLD / 2 - 8; z += 6)
@@ -701,7 +868,17 @@ int main() {
             Species& s = sp[GetRandomValue(0, 2)];
             s.inst.push_back({ px, ground(px, pz) - 0.3f, pz, s.scale * (0.7f + rnd() * 0.6f) });
         }
-    // Grass everywhere, spaced to suit the model's width
+    const float underbrushDensity=0.55f;
+    for(float z=-WORLD/2+8;z<WORLD/2-8;z+=3)
+        for(float x=-WORLD/2+8;x<WORLD/2-8;x+=3){
+            float px=x+rnd()*2.5f-1.25f, pz=z+rnd()*2.5f-1.25f;
+            float grove=fbm(px/180+37,pz/180+11);
+            float probability=Clamp(1.0f-fabsf(grove-0.2f)/0.12f,0.0f,1.0f)*underbrushDensity;
+            if(rnd()<0.30f || rnd()>probability) continue;
+            Species& s=underbrush[GetRandomValue(0,2)];
+            float size=0.12f+rnd()*0.26f;
+            s.inst.push_back({px,ground(px,pz)-0.3f,pz,s.scale*size});
+        }    // Grass everywhere, spaced to suit the model's width
     float gap = Clamp(grass[0].width * 0.26f, 0.70f, 1.00f);
     const float CELL = 64;
     for (float cz = -WORLD / 2; cz < WORLD / 2; cz += CELL)
@@ -726,6 +903,24 @@ int main() {
                 grass[v].cells.push_back({ first[v], (int)grass[v].inst.size() - first[v], cx + CELL / 2, cz + CELL / 2 });
         }
 
+    const float FLOWER_DENSITY=0.015f, FLOWER_SCALE_MIN=0.85f, FLOWER_SCALE_RANGE=0.35f;
+    for(size_t cell=0;cell<grass[0].cells.size();cell++){
+        int first[3];
+        for(int v=0;v<3;v++) first[v]=(int)flowers[v].inst.size();
+        for(int g=0;g<3;g++){
+            const Cell& gc=grass[g].cells[cell];
+            for(int i=gc.first;i<gc.first+gc.count;i++) if(rnd()<FLOWER_DENSITY){
+                int fi=GetRandomValue(0,2); Species& f=flowers[fi];
+                float size=FLOWER_SCALE_MIN+rnd()*FLOWER_SCALE_RANGE;
+                flowers[fi].inst.push_back({grass[g].inst[i].x,grass[g].inst[i].y,grass[g].inst[i].z,f.scale*size});
+            }
+        }
+        for(int v=0;v<3;v++){
+            for(int i=(int)flowers[v].inst.size()-1;i>first[v];i--)
+                std::swap(flowers[v].inst[i],flowers[v].inst[GetRandomValue(first[v],i)]);
+            flowers[v].cells.push_back({first[v],(int)flowers[v].inst.size()-first[v],grass[0].cells[cell].x,grass[0].cells[cell].z});
+        }
+    }
     for (auto& s : grass) { s.maxDist = 480; s.cutoff = 0.35f; s.vary = 0.55f; }
     for (Species* ptr : all) { Species& s = *ptr;
         if (s.inst.empty()) continue;
@@ -757,32 +952,43 @@ int main() {
     auto drawFoliage = [&](int shadowPass) {
         rlDrawRenderBatchActive();
         rlEnableShader(treeSh.id);
-        rlSetUniform(GetShaderLocation(treeSh, "shadowPass"), &shadowPass, RL_SHADER_UNIFORM_INT, 1);
+        rlSetUniform(locTreeShadowPass, &shadowPass, RL_SHADER_UNIFORM_INT, 1);
         rlEnableShader(treeSh.id);
-        rlSetUniformMatrix(GetShaderLocation(treeSh, "mvp"), MatrixMultiply(rlGetMatrixModelview(), rlGetMatrixProjection()));
-        rlSetUniform(GetShaderLocation(treeSh, "cam"), &pos, RL_SHADER_UNIFORM_VEC3, 1);
+        rlSetUniformMatrix(locTreeMvp, MatrixMultiply(rlGetMatrixModelview(), rlGetMatrixProjection()));
+        rlSetUniform(locTreeCam, &pos, RL_SHADER_UNIFORM_VEC3, 1);
         Vector2 grid = { (float)YAWS, (float)PITCHES };
-        rlSetUniform(GetShaderLocation(treeSh, "grid"), &grid, RL_SHADER_UNIFORM_VEC2, 1);
+        rlSetUniform(locTreeGrid, &grid, RL_SHADER_UNIFORM_VEC2, 1);
         float windTime = (float)GetTime();
-        rlSetUniform(GetShaderLocation(treeSh, "time"), &windTime, RL_SHADER_UNIFORM_FLOAT, 1);
+        rlSetUniform(locTreeTime, &windTime, RL_SHADER_UNIFORM_FLOAT, 1);
         for (Species* ptr : all) { Species& s = *ptr;
             if (s.inst.empty()) continue;
-            float maxDist = shadowPass ? 1e6f : s.maxDist;
-            rlSetUniform(GetShaderLocation(treeSh, "maxDist"), &maxDist, RL_SHADER_UNIFORM_FLOAT, 1);
-            rlSetUniform(GetShaderLocation(treeSh, "nearDist"), &s.nearDist, RL_SHADER_UNIFORM_FLOAT, 1);
-            rlSetUniform(GetShaderLocation(treeSh, "vary"), &s.vary, RL_SHADER_UNIFORM_FLOAT, 1);
-            rlSetUniform(GetShaderLocation(treeSh, "cutoff"), &s.cutoff, RL_SHADER_UNIFORM_FLOAT, 1);
-            rlSetUniform(GetShaderLocation(treeSh, "turn"), &s.turn, RL_SHADER_UNIFORM_FLOAT, 1);
-            rlSetUniform(GetShaderLocation(treeSh, "radius"), &s.radius, RL_SHADER_UNIFORM_FLOAT, 1);
-            rlSetUniform(GetShaderLocation(treeSh, "centerH"), &s.centerH, RL_SHADER_UNIFORM_FLOAT, 1);
+            if(shadowPass!=1 && !s.cells.empty()) std::sort(s.cells.begin(),s.cells.end(),[&](const Cell& a,const Cell& b){
+                float ax=a.x-pos.x, az=a.z-pos.z, bx=b.x-pos.x, bz=b.z-pos.z;
+                return ax*ax+az*az < bx*bx+bz*bz;
+            });
+            float maxDist = shadowPass==1 ? 1e6f : s.maxDist;
+            rlSetUniform(locTreeMaxDist, &maxDist, RL_SHADER_UNIFORM_FLOAT, 1);
+            rlSetUniform(locTreeNearDist, &s.nearDist, RL_SHADER_UNIFORM_FLOAT, 1);
+            rlSetUniform(locTreeVary, &s.vary, RL_SHADER_UNIFORM_FLOAT, 1);
+            rlSetUniform(locTreeCutoff, &s.cutoff, RL_SHADER_UNIFORM_FLOAT, 1);
+            rlSetUniform(locTreeTurn, &s.turn, RL_SHADER_UNIFORM_FLOAT, 1);
+            rlSetUniform(locTreeRadius, &s.radius, RL_SHADER_UNIFORM_FLOAT, 1);
+            rlSetUniform(locTreeCenterH, &s.centerH, RL_SHADER_UNIFORM_FLOAT, 1);
             rlActiveTextureSlot(0);
             rlEnableTexture(s.atlas.id);
             rlEnableVertexArray(s.vao);
-            if (s.cells.empty() || shadowPass) rlDrawVertexArrayInstanced(0, 6, (int)s.inst.size());
+            if (s.cells.empty() || shadowPass==1) rlDrawVertexArrayInstanced(0, 6, (int)s.inst.size());
             else for (const Cell& cl : s.cells) {
                 float dist = Vector2Distance({ cl.x, cl.z }, { pos.x, pos.z });
                 if (cl.count == 0 || dist > s.maxDist + 48) continue;
-                if (fabsf(pitch) < 0.6f && dist > 110 && (cl.x - pos.x) * sinf(yaw) + (cl.z - pos.z) * cosf(yaw) < 0) continue;
+                if (fabsf(pitch)<0.6f && dist>110){
+                    float dx=cl.x-pos.x, dz=cl.z-pos.z;
+                    float ahead=dx*sinf(yaw)+dz*cosf(yaw);
+                    float side=dx*cosf(yaw)-dz*sinf(yaw);
+                    float tanHalf=0.57735027f*(float)GetScreenWidth()/std::max(GetScreenHeight(),1)/cosf(pitch);
+                    float margin=48.0f*sqrtf(1.0f+tanHalf*tanHalf);
+                    if(ahead<0.0f || fabsf(side)>ahead*tanHalf+margin) continue;
+                }
                 float density = 1.0f - Clamp((dist - 170.0f) / (s.maxDist - 170.0f), 0.0f, 1.0f);
                 density = density * density * (3.0f - 2.0f * density);
                 int count = (int)(cl.count * density);
@@ -814,22 +1020,34 @@ int main() {
     drawFoliage(1);
     EndTextureMode();
     rlDisableDepthTest();
-    SetShaderValue(groundSh,GetShaderLocation(groundSh,"grassAtlas"),&grassSlot,SHADER_UNIFORM_INT);
-    SetShaderValue(groundSh,GetShaderLocation(groundSh,"grassTileSize"),&grassTileSize,SHADER_UNIFORM_FLOAT);
+    SetShaderValue(groundSh,locGroundAtlas,&grassSlot,SHADER_UNIFORM_INT);
+    SetShaderValue(groundSh,locGroundTile,&grassTileSize,SHADER_UNIFORM_FLOAT);
     rlActiveTextureSlot(grassSlot);
     rlEnableTexture(grass[0].atlas.id);
     rlActiveTextureSlot(0);
-    SetShaderValue(groundSh, GetShaderLocation(groundSh, "shadowTex"), &shadowSlot, SHADER_UNIFORM_INT);
-    SetShaderValue(treeSh, GetShaderLocation(treeSh, "shadowTex"), &shadowSlot, SHADER_UNIFORM_INT);
-    SetShaderValue(nearSh,GetShaderLocation(nearSh,"shadowTex"),&shadowSlot,SHADER_UNIFORM_INT);
+    SetShaderValue(groundSh, locGroundShadow, &shadowSlot, SHADER_UNIFORM_INT);
+    SetShaderValue(treeSh, locTreeShadowTex, &shadowSlot, SHADER_UNIFORM_INT);
+    SetShaderValue(nearSh,locNearShadow,&shadowSlot,SHADER_UNIFORM_INT);
     int selfSlot=13;
-    SetShaderValue(nearSh,GetShaderLocation(nearSh,"selfShadow"),&selfSlot,SHADER_UNIFORM_INT);
+    SetShaderValue(nearSh,locNearSelfShadow,&selfSlot,SHADER_UNIFORM_INT);
     rlActiveTextureSlot(shadowSlot);
     rlEnableTexture(smapDepth);
     rlActiveTextureSlot(0);
 
     SetTraceLogLevel(LOG_WARNING);       // per-frame mipmap messages would flood the console
     while (!WindowShouldClose()) {
+        if(IsKeyPressed(KEY_F3)) showGpuProfile=!showGpuProfile;
+        int gpuSlot=gpuFrame%3; bool gpuRecord[6];
+        for(int i=0;i<6;i++){
+            gpuRecord[i]=showGpuProfile&&gpuTimerSupported;
+            if(gpuRecord[i]&&gpuPending[i][gpuSlot]){
+                int available=0; gpuGet(gpuQueries[i][gpuSlot],0x8867,&available);
+                if(available){ unsigned long long ns=0; gpuGet64(gpuQueries[i][gpuSlot],0x8866,&ns); gpuMs[i]=ns*1e-6f; gpuPending[i][gpuSlot]=false; }
+                else gpuRecord[i]=false;
+            }
+        }
+        auto beginGpu=[&](int pass){if(gpuRecord[pass]) gpuBegin(0x88BF,gpuQueries[pass][gpuSlot]);};
+        auto endGpu=[&](int pass){if(gpuRecord[pass]){gpuEnd(0x88BF); gpuPending[pass][gpuSlot]=true;}};
         float dt = GetFrameTime();
         if (locked && (IsKeyPressed(KEY_ESCAPE) || !IsWindowFocused())) { EnableCursor(); locked = false; }
         else if (!locked && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { DisableCursor(); locked = true; skip = 2; }
@@ -960,7 +1178,7 @@ int main() {
             haveHistory=false;
         }
         Matrix view=MatrixLookAt(eye,Vector3Add(eye,f),cam.up);
-        Matrix proj=MatrixPerspective(60*DEG2RAD,(double)W/std::max(H,1),0.0001,3000);
+        Matrix proj=MatrixPerspective(60*DEG2RAD,(double)W/std::max(H,1),0.1,3000);
         Matrix currentVP=MatrixMultiply(view,proj);
 
         bool valid=haveHistory && dt<0.15f && Vector3Distance(pos,previousPos)<80.0f
@@ -971,47 +1189,75 @@ int main() {
         Vector3 camRight = Vector3Normalize(Vector3CrossProduct(f, cam.up));
         Vector2 res = { (float)GetRenderWidth(), (float)GetRenderHeight() };
         float now = (float)GetTime();
-        SetShaderValue(sky, GetShaderLocation(sky, "cloudCam"), &eye, SHADER_UNIFORM_VEC3);
-        SetShaderValue(sky, GetShaderLocation(sky, "fwd"), &f, SHADER_UNIFORM_VEC3);
-        SetShaderValue(sky, GetShaderLocation(sky, "right"), &camRight, SHADER_UNIFORM_VEC3);
-        SetShaderValue(sky, GetShaderLocation(sky, "up"), &cam.up, SHADER_UNIFORM_VEC3);
-        SetShaderValue(sky, GetShaderLocation(sky, "res"), &res, SHADER_UNIFORM_VEC2);
-        SetShaderValue(sky, GetShaderLocation(sky, "time"), &now, SHADER_UNIFORM_FLOAT);
+        SetShaderValue(sky, locSkyCloudCam, &eye, SHADER_UNIFORM_VEC3);
+        SetShaderValue(sky, locSkyFwd, &f, SHADER_UNIFORM_VEC3);
+        SetShaderValue(sky, locSkyRight, &camRight, SHADER_UNIFORM_VEC3);
+        SetShaderValue(sky, locSkyUp, &cam.up, SHADER_UNIFORM_VEC3);
+        SetShaderValue(sky, locSkyRes, &res, SHADER_UNIFORM_VEC2);
+        SetShaderValue(sky, locSkyTime, &now, SHADER_UNIFORM_FLOAT);
+        beginGpu(0);
         BeginShaderMode(sky);
         DrawRectangle(0, 0, GetScreenWidth(), GetScreenHeight(), WHITE);
         EndShaderMode();
+        endGpu(0);
         BeginMode3D(cam);
-        rlSetMatrixProjection(MatrixPerspective(60 * DEG2RAD, (double)GetScreenWidth() / std::max(GetScreenHeight(), 1), 0.0001, 3000));
+        rlSetMatrixProjection(MatrixPerspective(60 * DEG2RAD, (double)GetScreenWidth() / std::max(GetScreenHeight(), 1), 0.1,3000));
         rlDisableBackfaceCulling();
-        SetShaderValue(groundSh, GetShaderLocation(groundSh, "cam"), &pos, SHADER_UNIFORM_VEC3);
+        beginGpu(1);
+        SetShaderValue(groundSh, locGroundCam, &pos, SHADER_UNIFORM_VEC3);
+        SetShaderValue(groundSh, locGroundTime, &now, SHADER_UNIFORM_FLOAT);
+        SetShaderValue(nearSh, locNearTime, &now, SHADER_UNIFORM_FLOAT);
         DrawMesh(terrain, groundMat, MatrixIdentity());
+        endGpu(1);
 
+        rlDrawRenderBatchActive();
+        rlEnableDepthMask();
+        rlColorMask(false,false,false,false);
+        beginGpu(2);
+        drawFoliage(2);
+        endGpu(2);
+        rlColorMask(true,true,true,true);
+        rlDisableDepthMask();
+        beginGpu(3);
         drawFoliage(0);
+        endGpu(3);
+        rlEnableDepthMask();
         // Draw nearby plants as meshes at their original placement and scale.
         auto drawNearPlant=[&](Model& model,BoundingBox bounds,Species& s,const Vector4& inst,bool isGrass){
-            Vector3 c=Vector3Add({inst.x,inst.y,inst.z},{0,s.centerH*inst.w,0});
-            float dist=Vector3Distance(eye,c);
-            if (dist>=s.nearDist*1.25f) return;
+            float yStretch=1.0f;
+            if (!isGrass) {
+                unsigned hx=(unsigned)((int)floorf(inst.x*2.0f)+2048);
+                unsigned hz=(unsigned)((int)floorf(inst.z*2.0f)+2048);
+                unsigned hh=hx*374761393u+hz*668265263u;
+                hh=(hh^(hh>>13))*1274126177u; hh^=hh>>16;
+                yStretch=Lerp(0.93f,1.07f,(hh&1023)/1023.0f);
+            }
+            Vector3 c=Vector3Add({inst.x,inst.y,inst.z},{0,s.centerH*inst.w*yStretch,0});
+            float dx=eye.x-c.x, dy=eye.y-c.y, dz=eye.z-c.z;
+            float nearLimit=s.nearDist*1.25f;
+            if(dx*dx+dy*dy+dz*dz>=nearLimit*nearLimit) return;
+            float dist=sqrtf(dx*dx+dy*dy+dz*dz);
             float farWeight=Clamp((dist-s.nearDist*0.75f)/(s.nearDist*0.5f),0,1);
             farWeight=farWeight*farWeight*(3.0f-2.0f*farWeight);
-            SetShaderValue(nearSh,GetShaderLocation(nearSh,"farWeight"),&farWeight,SHADER_UNIFORM_FLOAT);
+            SetShaderValue(nearSh,locNearFarWeight,&farWeight,SHADER_UNIFORM_FLOAT);
             float casterDepth=Vector3DotProduct(c,Vector3Normalize({0.4f,0.8f,0.3f}));
-            SetShaderValue(nearSh,GetShaderLocation(nearSh,"casterDepth"),&casterDepth,SHADER_UNIFORM_FLOAT);
-            SetShaderValueMatrix(nearSh,GetShaderLocation(nearSh,"localLightVP"),s.lightVP);
+            SetShaderValue(nearSh,locNearCasterDepth,&casterDepth,SHADER_UNIFORM_FLOAT);
+            SetShaderValueMatrix(nearSh,locNearLightVP,s.lightVP);
             rlActiveTextureSlot(selfSlot);
             rlEnableTexture(s.selfDepth);
             rlActiveTextureSlot(0);
             Vector3 pivot={ (bounds.min.x+bounds.max.x)*0.5f*inst.w,
-                            bounds.min.y*inst.w, (bounds.min.z+bounds.max.z)*0.5f*inst.w };
+                            bounds.min.y*inst.w*yStretch, (bounds.min.z+bounds.max.z)*0.5f*inst.w };
             pivot=Vector3RotateByAxisAngle(pivot,{0,1,0},s.turn);
             Vector3 at=Vector3Subtract({inst.x,inst.y,inst.z},pivot);
             int grassFlag=isGrass ? 1 : 0;
             Vector2 span={bounds.min.y,bounds.max.y};
-            SetShaderValue(nearSh,GetShaderLocation(nearSh,"cam"),&eye,SHADER_UNIFORM_VEC3);
-            SetShaderValue(nearSh,GetShaderLocation(nearSh,"isGrass"),&grassFlag,SHADER_UNIFORM_INT);
-            SetShaderValue(nearSh,GetShaderLocation(nearSh,"span"),&span,SHADER_UNIFORM_VEC2);
-            DrawModelEx(model,at,{0,1,0},s.turn*RAD2DEG,{inst.w,inst.w,inst.w},WHITE);
+            SetShaderValue(nearSh,locNearCam,&eye,SHADER_UNIFORM_VEC3);
+            SetShaderValue(nearSh,locNearIsGrass,&grassFlag,SHADER_UNIFORM_INT);
+            SetShaderValue(nearSh,locNearSpan,&span,SHADER_UNIFORM_VEC2);
+            DrawModelEx(model,at,{0,1,0},s.turn*RAD2DEG,{inst.w,inst.w*yStretch,inst.w},WHITE);
         };
+        beginGpu(4);
         for (Species& s : sp) for (const Vector4& inst : s.inst)
             drawNearPlant(nearTree,treeBounds,s,inst,false);
         for (Species& s : grass) for (const Cell& cell : s.cells) {
@@ -1019,15 +1265,17 @@ int main() {
             for (int i=cell.first;i<cell.first+cell.count;i++)
                 drawNearPlant(nearGrass,grassBounds,s,s.inst[i],true);
         }
+        endGpu(4);
         EndMode3D();
 
         EndTextureMode();
 
+        beginGpu(5);
         Vector2 halfRes = { (float)half.texture.width, (float)half.texture.height };
         BeginTextureMode(half);
         BeginShaderMode(bright);
-        SetShaderValue(bright, GetShaderLocation(bright, "res"), &halfRes, SHADER_UNIFORM_VEC2);
-        SetShaderValueTexture(bright, GetShaderLocation(bright, "scene"), frame.texture);
+        SetShaderValue(bright, locBrightRes, &halfRes, SHADER_UNIFORM_VEC2);
+        SetShaderValueTexture(bright, locBrightScene, frame.texture);
         DrawRectangle(0, 0, half.texture.width, half.texture.height, WHITE);
         EndShaderMode();
         EndTextureMode();
@@ -1039,22 +1287,27 @@ int main() {
         Vector2 sunUV = { 0.5f + 0.5f * Vector3DotProduct(sunDir, camRight) / (z * res.x / res.y),
                           0.5f + 0.5f * Vector3DotProduct(sunDir, cam.up) / z };
         BeginShaderMode(post);
-        SetShaderValue(post, GetShaderLocation(post, "res"), &res, SHADER_UNIFORM_VEC2);
-        SetShaderValue(post, GetShaderLocation(post, "sunUV"), &sunUV, SHADER_UNIFORM_VEC2);
-        SetShaderValue(post, GetShaderLocation(post, "sunFront"), &sunFront, SHADER_UNIFORM_FLOAT);
+        SetShaderValue(post, locPostRes, &res, SHADER_UNIFORM_VEC2);
+        SetShaderValue(post, locPostSunUV, &sunUV, SHADER_UNIFORM_VEC2);
+        SetShaderValue(post, locPostSunFront, &sunFront, SHADER_UNIFORM_FLOAT);
         int useBlur=valid ? 1 : 0;
-        SetShaderValue(post,GetShaderLocation(post,"motionBlur"),&useBlur,SHADER_UNIFORM_INT);
-        SetShaderValue(post,GetShaderLocation(post,"cameraPos"),&eye,SHADER_UNIFORM_VEC3);
-        SetShaderValue(post,GetShaderLocation(post,"cameraForward"),&f,SHADER_UNIFORM_VEC3);
-        SetShaderValue(post,GetShaderLocation(post,"cameraRight"),&camRight,SHADER_UNIFORM_VEC3);
-        SetShaderValue(post,GetShaderLocation(post,"cameraUp"),&cam.up,SHADER_UNIFORM_VEC3);
-        SetShaderValueMatrix(post,GetShaderLocation(post,"previousVP"),previousVP);
+        SetShaderValue(post,locPostMotionBlur,&useBlur,SHADER_UNIFORM_INT);
+        SetShaderValue(post,locPostCameraPos,&eye,SHADER_UNIFORM_VEC3);
+        SetShaderValue(post,locPostCameraForward,&f,SHADER_UNIFORM_VEC3);
+        SetShaderValue(post,locPostCameraRight,&camRight,SHADER_UNIFORM_VEC3);
+        SetShaderValue(post,locPostCameraUp,&cam.up,SHADER_UNIFORM_VEC3);
+        SetShaderValueMatrix(post,locPostPreviousVP,previousVP);
         Texture2D depthTexture=frame.depth;
-        SetShaderValueTexture(post,GetShaderLocation(post,"sceneDepth"),depthTexture);
-        SetShaderValueTexture(post, GetShaderLocation(post, "scene"), frame.texture);
-        SetShaderValueTexture(post, GetShaderLocation(post, "bloom"), half.texture);
+        SetShaderValueTexture(post,locPostSceneDepth,depthTexture);
+        SetShaderValueTexture(post, locPostScene, frame.texture);
+        SetShaderValueTexture(post, locPostBloom, half.texture);
         DrawRectangle(0, 0, GetScreenWidth(), GetScreenHeight(), WHITE);
         EndShaderMode();
+        endGpu(5);
+        if(showGpuProfile){
+            if(gpuTimerSupported) DrawText(TextFormat("GPU ms sky %.1f ground %.1f depth %.1f foliage %.1f near %.1f post %.1f (F3)",gpuMs[0],gpuMs[1],gpuMs[2],gpuMs[3],gpuMs[4],gpuMs[5]),10,56,16,BLACK);
+            else DrawText("GPU timer queries unavailable (F3)",10,56,16,BLACK);
+        }
         DrawText(TextFormat("FPS %d | trees %d | %s", GetFPS(), (int)(sp[0].inst.size() + sp[1].inst.size() + sp[2].inst.size()), flying ? "Flying" : (grounded ? "Walking" : "Airborne")), 10, 10, 20, BLACK);
         DrawText("WASD move | Space jump / double Space fly | Shift sprint | Flight Space up / Ctrl down, Shift fast, wheel speed | Esc mouse", 10, 34, 18, BLACK);
         EndDrawing();
@@ -1062,9 +1315,13 @@ int main() {
         previousPos=pos;
         previousForward=f;
         haveHistory=true;
+        gpuFrame++;
     }
 
-    for (Species* ptr : all) { Species& s = *ptr; UnloadTexture(s.atlas); rlUnloadVertexArray(s.vao); rlUnloadVertexBuffer(s.vbo); }
+    for (auto& s : sp) UnloadTexture(s.atlas);
+    for (auto& s : grass) UnloadTexture(s.atlas);
+    for (auto& s : flowers) UnloadTexture(s.atlas);
+    for (Species* ptr : all) { Species& s = *ptr; rlUnloadVertexArray(s.vao); rlUnloadVertexBuffer(s.vbo); }
     rlUnloadFramebuffer(smap.id);        // also frees the depth texture
     UnloadMesh(terrain);
     UnloadShader(sky);
