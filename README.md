@@ -16,20 +16,22 @@ Imposter-Engine is a C++ and raylib renderer built around view-dependent imposto
 
 ## Requirements
 
-- Windows
+- Windows x64
 - A GPU with OpenGL 3.3 support
-- MSYS2 UCRT64 with `g++` and raylib for building
+- Internet access for automatic dependency installation
 
-The atlas and shadow maps use substantial GPU memory. The first launch may take a while while models are baked.
+The atlas and shadow maps use substantial GPU memory. The program bakes its models when it starts, which may take a while.
 
 ## Build and run
 
-1. Install raylib and the C++ compiler in the MSYS2 UCRT64 environment.
-2. Make sure `C:\msys64\ucrt64\bin` exists. If your installation is elsewhere, update `BIN` in `compile.bat`.
-3. Run `compile.bat`.
-4. Launch `imposter.exe` from the project folder.
+1. Run `compile.bat` from the project folder.
+2. Launch `imposter.exe` when the build finishes.
 
-Keep `tree.glb`, `grass.glb`, and the runtime DLLs next to the executable. The program loads its assets from the executable's directory.
+The script checks for MSYS2 UCRT64, the C++ compiler, and raylib. If MSYS2 is missing, it tries WinGet first and falls back to downloading the official MSYS2 installer. If the compiler or raylib is missing, it updates MSYS2 and installs the required packages. It also copies the runtime DLLs beside the executable.
+
+To use an existing MSYS2 installation in a custom folder, set the `MSYS2_ROOT` environment variable to that folder before running the script. The default location is `C:\msys64`.
+
+Keep `tree.glb` and `grass.glb` next to the executable. The program loads its assets from the executable's directory.
 
 ## Controls
 
