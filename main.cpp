@@ -731,6 +731,7 @@ static Mesh makeTerrain() {
 int main() {
     SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_VSYNC_HINT | FLAG_MSAA_4X_HINT);
     InitWindow(1600, 900, "Impostor Engine");
+    InitAudioDevice();
     auto gpuGen=reinterpret_cast<GenQueriesFn>(rlGetProcAddress("glGenQueries"));
     auto gpuBegin=reinterpret_cast<BeginQueryFn>(rlGetProcAddress("glBeginQuery"));
     auto gpuEnd=reinterpret_cast<EndQueryFn>(rlGetProcAddress("glEndQuery"));
@@ -743,6 +744,45 @@ int main() {
     float gpuMs[6]={};
     bool showGpuProfile=false; int gpuFrame=0;
     ChangeDirectory(GetApplicationDirectory());
+
+    bool ambientLoaded=false;
+    Music ambientMusic[2]={};
+    bool footstepLoaded=false;
+    Sound footstepSounds[4]={};
+    if (IsAudioDeviceReady()) {
+        ambientMusic[0]=LoadMusicStream("ambient.mp3");
+        ambientMusic[1]=LoadMusicStream("ambient.mp3");
+        ambientLoaded=ambientMusic[0].frameCount>0 && ambientMusic[1].frameCount>0;
+        if (ambientLoaded) {
+            SetMusicVolume(ambientMusic[0],0.35f);
+            SetMusicVolume(ambientMusic[1],0.0f);
+            PlayMusicStream(ambientMusic[0]);
+        }
+        constexpr int footstepRate=22050;
+        for (int variation=0; variation<4; variation++) {
+            constexpr int frameCount=footstepRate*9/50;
+            short* samples=(short*)calloc(frameCount,sizeof(short));
+            unsigned int seed=0x1A2B3C4Du+(unsigned int)variation*0x9E3779B9u;
+            float filteredNoise=0.0f;
+            for (int i=0;i<frameCount;i++) {
+                seed=(seed*1664525u+1013904223u);
+                float noise=((seed>>16)&0xFFFF)/32767.5f-1.0f;
+                filteredNoise=filteredNoise*0.78f+noise*0.22f;
+                float t=(float)i/footstepRate;
+                float impact=expf(-t*38.0f)*(1.0f-expf(-t*240.0f));
+                float thump=(sinf(2.0f*PI*(72.0f+variation*2.0f)*t)
+                    +0.32f*sinf(2.0f*PI*137.0f*t))*expf(-t*17.0f);
+                float scrape=filteredNoise*expf(-t*32.0f);
+                float sample=thump*0.58f+impact*0.30f+scrape*0.12f;
+                samples[i]=(short)(Clamp(sample,-1.0f,1.0f)*32767.0f);
+            }
+            Wave wave={frameCount,(unsigned int)footstepRate,16,1,samples};
+            footstepSounds[variation]=LoadSoundFromWave(wave);
+            free(samples);
+        }
+        footstepLoaded=footstepSounds[0].frameCount>0;
+        SetMasterVolume(1.0f);
+    }
 
     Shader capture = LoadShaderFromMemory(MESH_VS, CAPTURE_FS);
     Shader groundSh = LoadShaderFromMemory(MESH_VS, GROUND_FS);
@@ -942,12 +982,54 @@ int main() {
     constexpr float eyeHeight=1.75f;
     bool flying=false, grounded=true;
     float verticalSpeed=0, lastSpace=-10, bobPhase=0, bobAmount=0, landingShake=0;
+    float previousBobCos=1.0f;
     float visualEyeY=pos.y;
     Vector3 walkVelocity={0,0,0};
     SetExitKey(KEY_NULL);                // Escape unlocks the mouse instead of quitting
     DisableCursor();
     bool locked = true;
     int skip = 2;                        // ignore the mouse jump right after locking
+    int activeAmbient=0;
+    bool ambientCrossfading=false;
+    float ambientCrossfade=0.0f;
+    constexpr float ambientCrossfadeDuration=4.0f;
+
+    auto updateAmbient=[&](float simDt) {
+        if (!ambientLoaded || !IsAudioDeviceReady()) return;
+        UpdateMusicStream(ambientMusic[0]);
+        UpdateMusicStream(ambientMusic[1]);
+
+        int nextAmbient=1-activeAmbient;
+        float remaining=GetMusicTimeLength(ambientMusic[activeAmbient])-GetMusicTimePlayed(ambientMusic[activeAmbient]);
+        if (!ambientCrossfading && remaining>0.0f && remaining<=ambientCrossfadeDuration) {
+            SeekMusicStream(ambientMusic[nextAmbient],0.0f);
+            SetMusicVolume(ambientMusic[nextAmbient],0.0f);
+            PlayMusicStream(ambientMusic[nextAmbient]);
+            ambientCrossfading=true;
+            ambientCrossfade=0.0f;
+        }
+
+        if (ambientCrossfading) {
+            ambientCrossfade=std::min(ambientCrossfade+simDt,ambientCrossfadeDuration);
+            float t=ambientCrossfade/ambientCrossfadeDuration;
+            float fade=t*t*(3.0f-2.0f*t);
+            SetMusicVolume(ambientMusic[activeAmbient],0.35f*(1.0f-fade));
+            SetMusicVolume(ambientMusic[nextAmbient],0.35f*fade);
+            if (t>=1.0f) {
+                StopMusicStream(ambientMusic[activeAmbient]);
+                SeekMusicStream(ambientMusic[activeAmbient],0.0f);
+                SetMusicVolume(ambientMusic[activeAmbient],0.0f);
+                activeAmbient=nextAmbient;
+                ambientCrossfading=false;
+                ambientCrossfade=0.0f;
+                SetMusicVolume(ambientMusic[activeAmbient],0.35f);
+            }
+        } else if (!IsMusicStreamPlaying(ambientMusic[activeAmbient])) {
+            SeekMusicStream(ambientMusic[activeAmbient],0.0f);
+            SetMusicVolume(ambientMusic[activeAmbient],0.35f);
+            PlayMusicStream(ambientMusic[activeAmbient]);
+        }
+    };
 
     auto drawFoliage = [&](int shadowPass) {
         rlDrawRenderBatchActive();
@@ -1034,6 +1116,11 @@ int main() {
     rlEnableTexture(smapDepth);
     rlActiveTextureSlot(0);
 
+    struct FlockBird { Vector3 pos,vel; float speed,phase; } flock[11]={};
+    bool birdsActive=false; float birdsWait=(float)GetRandomValue(9,20), birdsElapsed=0;
+    Vector3 birdsCenter={0,0,0}, birdsDir={1,0,0}, birdsSide={0,0,1}, birdsBaseDir={1,0,0}, birdsBaseSide={0,0,1};
+    float previousFootSin=0.0f;
+    float footstepCooldown=0.0f;
     SetTraceLogLevel(LOG_WARNING);       // per-frame mipmap messages would flood the console
     while (!WindowShouldClose()) {
         if(IsKeyPressed(KEY_F3)) showGpuProfile=!showGpuProfile;
@@ -1059,6 +1146,7 @@ int main() {
             pitch = Clamp(pitch - md.y * 0.0025f, -1.55f, 1.55f);
         }
         float simDt=Clamp(dt,0.0f,0.05f);
+        updateAmbient(simDt);
         double timeNow=GetTime();
         bool jumpPressed=false;
         if (IsKeyPressed(KEY_SPACE)) {
@@ -1068,6 +1156,7 @@ int main() {
                 verticalSpeed=0;
                 walkVelocity={0,0,0};
                 landingShake=0;
+                previousBobCos=cosf(bobPhase*2.0f);
                 if (!flying) {
                     float floorY=ground(pos.x,pos.z)+eyeHeight;
                     grounded=pos.y<=floorY+0.08f;
@@ -1130,7 +1219,10 @@ int main() {
             pos.x=next.x; pos.z=next.z;
             bool wasGrounded=grounded;
             bool jumped=jumpPressed && grounded;
-            if (jumped) { verticalSpeed=7.1f; grounded=false; }
+            if (jumped) {
+                verticalSpeed=7.1f;
+                grounded=false;
+            }
             verticalSpeed-=20.0f*simDt;
             pos.y+=verticalSpeed*simDt;
             float floorY=ground(pos.x,pos.z)+eyeHeight;
@@ -1145,6 +1237,9 @@ int main() {
         }
         bobAmount=Lerp(bobAmount,moving,1.0f-expf(-simDt*10.0f));
         bobPhase+=simDt*10.5f*Clamp(bobAmount,0.0f,1.25f);
+        float currentFootSin=sinf(bobPhase*2.0f);
+        float currentBobCos=cosf(bobPhase*2.0f);
+        previousBobCos=currentBobCos;
         landingShake*=expf(-simDt*10.0f);
         float bobY=sinf(bobPhase*2.0f)*0.055f*bobAmount;
         float bobX=sinf(bobPhase)*0.065f*bobAmount;
@@ -1160,7 +1255,84 @@ int main() {
         right={-cosf(viewYaw),0,sinf(viewYaw)};
         up=Vector3CrossProduct(right,f);
         float viewRoll=sinf(bobPhase)*0.014f*bobAmount;
-        Camera3D cam = { eye, Vector3Add(eye,f), Vector3RotateByAxisAngle(up,f,viewRoll), 60, CAMERA_PERSPECTIVE };        int W=GetRenderWidth(), H=GetRenderHeight();
+        Camera3D cam = { eye, Vector3Add(eye,f), Vector3RotateByAxisAngle(up,f,viewRoll), 60, CAMERA_PERSPECTIVE };
+        Vector3 flatForward={sinf(viewYaw),0,cosf(viewYaw)};
+        footstepCooldown=std::max(0.0f,footstepCooldown-simDt);
+        if (!flying && grounded && moving>0.15f) {
+            if (previousFootSin>0.0f && currentFootSin<=0.0f
+                && footstepCooldown<=0.0f && footstepLoaded) {
+                int variation=GetRandomValue(0,3);
+                SetSoundPitch(footstepSounds[variation],
+                    0.96f+(float)GetRandomValue(0,16)*0.01f);
+                SetSoundVolume(footstepSounds[variation],
+                    sprint ? 0.26f : 0.20f);
+                PlaySound(footstepSounds[variation]);
+                footstepCooldown=sprint ? 0.30f : 0.40f;
+            }
+        } else {
+            previousFootSin=currentFootSin;
+        }
+        if (!flying && grounded && moving>0.15f)
+            previousFootSin=currentFootSin;
+        if(!birdsActive){
+            birdsWait-=simDt;
+            if(birdsWait<=0){
+                float heading=(float)GetRandomValue(-150,150)*0.1f*DEG2RAD;
+                birdsDir=Vector3Normalize(Vector3Add(Vector3Scale(flatForward,cosf(heading)),Vector3Scale(right,sinf(heading))));
+                birdsSide={-birdsDir.z,0,birdsDir.x};
+                birdsBaseDir=birdsDir; birdsBaseSide=birdsSide;
+                birdsCenter=Vector3Add(eye,Vector3Subtract(Vector3Scale(flatForward,7.0f),Vector3Scale(birdsDir,44.0f)));
+                birdsCenter.y=ground(birdsCenter.x,birdsCenter.z)+24.0f;
+                for(int i=0;i<11;i++){
+                    int row=(i+1)/2, side=(i%2==1)?-1:1;
+                    Vector3 offset={0,0,0};
+                    if(i>0) offset=Vector3Add(Vector3Scale(birdsDir,-row*3.1f),Vector3Scale(birdsSide,(float)side*row*2.5f));
+                    flock[i].pos=Vector3Add(birdsCenter,offset);
+                    flock[i].pos.y=ground(flock[i].pos.x,flock[i].pos.z)+24.0f;
+                    flock[i].speed=28.0f+(float)GetRandomValue(0,40)*0.1f;
+                    flock[i].vel=Vector3Scale(birdsDir,flock[i].speed);
+                    flock[i].phase=(float)GetRandomValue(0,628)*0.01f;
+                }
+                birdsElapsed=0; birdsActive=true;
+            }
+        }
+        if(birdsActive){
+            birdsElapsed+=simDt;
+            float turn=sinf(birdsElapsed*0.62f)*0.13f;
+            Vector3 flowDir=Vector3Normalize(Vector3Add(Vector3Add(birdsBaseDir,Vector3Scale(birdsBaseSide,turn)),{0,0.025f*sinf(birdsElapsed*0.41f),0}));
+            birdsDir=Vector3Normalize(Vector3Lerp(birdsDir,flowDir,Clamp(simDt*1.4f,0.0f,1.0f)));
+            birdsSide={-birdsDir.z,0,birdsDir.x};
+            birdsCenter=Vector3Add(birdsCenter,Vector3Scale(birdsDir,30.0f*simDt));
+            birdsCenter.y=ground(birdsCenter.x,birdsCenter.z)+24.0f+sinf(birdsElapsed*0.45f)*2.0f;
+            Vector3 nextVel[11];
+            for(int i=0;i<11;i++){
+                int row=(i+1)/2, side=(i%2==1)?-1:1;
+                Vector3 target=birdsCenter;
+                if(i>0) target=Vector3Add(birdsCenter,Vector3Add(Vector3Scale(birdsDir,-row*3.1f),Vector3Scale(birdsSide,(float)side*row*2.5f)));
+                target.y=ground(target.x,target.z)+24.0f+sinf(birdsElapsed*0.45f)*2.0f;
+                Vector3 separation={0,0,0}, alignment={0,0,0}; int neighbors=0;
+                for(int j=0;j<11;j++) if(j!=i){
+                    Vector3 away=Vector3Subtract(flock[i].pos,flock[j].pos);
+                    float d2=Vector3LengthSqr(away);
+                    if(d2<16.0f){ separation=Vector3Add(separation,Vector3Scale(away,1.0f/std::max(d2,0.25f))); alignment=Vector3Add(alignment,flock[j].vel); neighbors++; }
+                }
+                if(neighbors>0) alignment=Vector3Scale(alignment,1.0f/neighbors);
+                Vector3 desired=Vector3Scale(birdsDir,flock[i].speed);
+                Vector3 steer=Vector3Add(Vector3Scale(Vector3Subtract(target,flock[i].pos),0.72f),Vector3Scale(separation,2.4f));
+                if(neighbors>0) steer=Vector3Add(steer,Vector3Scale(Vector3Subtract(alignment,flock[i].vel),0.22f));
+                Vector3 look=Vector3Add(flock[i].pos,Vector3Scale(flock[i].vel,2.0f));
+                float safeY=std::max(ground(flock[i].pos.x,flock[i].pos.z)+20.0f,ground(look.x,look.z)+30.0f);
+                float predictedY=flock[i].pos.y+flock[i].vel.y*2.0f;
+                if(predictedY<safeY) steer.y+=Clamp((safeY-predictedY)*3.2f,0.0f,55.0f)-std::min(flock[i].vel.y,0.0f)*1.2f;
+                Vector3 velocity=Vector3Add(flock[i].vel,Vector3Scale(Vector3Add(Vector3Subtract(desired,flock[i].vel),steer),Clamp(simDt*1.5f,0.0f,1.0f)));
+                float maxSpeed=flock[i].speed*1.22f, speedNow=Vector3Length(velocity);
+                if(speedNow>maxSpeed) velocity=Vector3Scale(velocity,maxSpeed/speedNow);
+                nextVel[i]=velocity;
+            }
+            for(int i=0;i<11;i++){flock[i].vel=nextVel[i]; flock[i].pos=Vector3Add(flock[i].pos,Vector3Scale(flock[i].vel,simDt));}
+            if(birdsElapsed>10.0f){birdsActive=false; birdsWait=(float)GetRandomValue(24,48);}
+        }
+        int W=GetRenderWidth(), H=GetRenderHeight();
         if (frame.texture.width!=W || frame.texture.height!=H) {
             if (frame.id) { UnloadRenderTexture(frame); UnloadRenderTexture(half); }
             const int fmt=PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
@@ -1265,6 +1437,52 @@ int main() {
             for (int i=cell.first;i<cell.first+cell.count;i++)
                 drawNearPlant(nearGrass,grassBounds,s,s.inst[i],true);
         }
+        if(birdsActive){
+            float fadeT=Clamp((Vector3Distance(eye,birdsCenter)-180.0f)/240.0f,0.0f,1.0f);
+            float fade=1.0f-fadeT*fadeT*(3.0f-2.0f*fadeT);
+            unsigned char alpha=(unsigned char)(fade*255.0f);
+            auto drawBird=[&](Vector3 p,Vector3 forward,float phase,float opacity){
+                unsigned char a=(unsigned char)(alpha*opacity);
+                Color birdColor={8,10,12,a};
+                Color wingColor={13,15,16,a};
+                Vector3 head=Vector3Add(p,Vector3Scale(forward,0.34f));
+                DrawSphereEx(p,0.13f,7,8,birdColor);
+                DrawSphereEx(head,0.09f,6,7,birdColor);
+                Vector3 beak=Vector3Add(head,Vector3Scale(forward,0.13f));
+                DrawTriangle3D(head,Vector3Add(beak,Vector3Scale(birdsSide,0.035f)),Vector3Subtract(beak,Vector3Scale(birdsSide,0.035f)),birdColor);
+                float bank=sinf(birdsElapsed*0.62f+phase*0.15f)*0.10f;
+                for(int sign : {-1,1}){
+                    float side=(float)sign;
+                    Vector3 shoulder=Vector3Add(p,Vector3Scale(forward,0.04f));
+                    Vector3 elbow=Vector3Add(Vector3Add(shoulder,Vector3Scale(birdsSide,side*0.48f)),{0,0.08f+side*bank*0.35f,0});
+                    Vector3 tip=Vector3Add(Vector3Add(shoulder,Vector3Scale(birdsSide,side*1.08f)),Vector3Add(Vector3Scale(forward,0.12f),{0,0.20f+side*bank,0}));
+                    Vector3 rear=Vector3Add(Vector3Add(shoulder,Vector3Scale(birdsSide,side*0.66f)),Vector3Add(Vector3Scale(forward,-0.38f),{0,0.10f+side*bank*0.5f,0}));
+                    DrawTriangle3D(shoulder,elbow,tip,wingColor);
+                    DrawTriangle3D(shoulder,tip,rear,birdColor);
+                    for(int feather=0;feather<3;feather++){
+                        float t=(float)feather/3.0f;
+                        Vector3 a=Vector3Lerp(elbow,tip,t);
+                        Vector3 b=Vector3Lerp(elbow,tip,t+0.24f);
+                        Vector3 c=Vector3Add(b,Vector3Add(Vector3Scale(forward,-0.28f),{0,0.04f+side*bank*0.4f,0}));
+                        DrawTriangle3D(a,b,c,birdColor);
+                    }
+                }
+                Vector3 tail=Vector3Subtract(p,Vector3Scale(forward,0.10f));
+                for(int feather=-1;feather<=1;feather++){
+                    Vector3 a=Vector3Add(tail,Vector3Scale(birdsSide,feather*0.045f));
+                    Vector3 b=Vector3Subtract(tail,Vector3Scale(forward,0.31f));
+                    Vector3 c=Vector3Add(b,Vector3Scale(birdsSide,feather*0.09f));
+                    DrawTriangle3D(a,b,c,birdColor);
+                }
+            };
+            for(int i=0;i<11;i++){
+                Vector3 p=flock[i].pos;
+                Vector3 forward=Vector3Normalize(flock[i].vel);
+                drawBird(Vector3Subtract(p,Vector3Scale(flock[i].vel,0.055f)),forward,flock[i].phase,0.06f);
+                drawBird(Vector3Subtract(p,Vector3Scale(flock[i].vel,0.028f)),forward,flock[i].phase,0.12f);
+                drawBird(p,forward,flock[i].phase,1.0f);
+            }
+        }
         endGpu(4);
         EndMode3D();
 
@@ -1335,6 +1553,14 @@ int main() {
     UnloadShader(nearSh);
     UnloadShader(capture); UnloadShader(treeSh);
     UnloadMaterial(groundMat);           // also unloads groundSh
+    if (ambientLoaded) {
+        UnloadMusicStream(ambientMusic[0]);
+        UnloadMusicStream(ambientMusic[1]);
+    }
+    if (footstepLoaded) {
+        for (Sound& sound : footstepSounds) UnloadSound(sound);
+    }
+    CloseAudioDevice();
     CloseWindow();
     return 0;
 }
