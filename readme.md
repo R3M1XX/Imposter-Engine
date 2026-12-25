@@ -33,7 +33,7 @@ The script checks for MSYS2 UCRT64, the C++ compiler, and raylib. If MSYS2 is mi
 
 To use an existing MSYS2 installation in a custom folder, set the `MSYS2_ROOT` environment variable to that folder before running the script. The default location is `C:\msys64`.
 
-Keep `tree.glb`, `grass.glb`, and `flower.glb` next to the executable. The program loads its assets from the executable's directory.
+Keep `tree.glb`, `grass.glb`, `flower.glb`, `footstep_1.wav`, and `footstep_2.wav` next to the executable. The program loads its assets from the executable's directory.
 
 ## Controls
 

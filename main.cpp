@@ -748,7 +748,7 @@ int main() {
     bool ambientLoaded=false;
     Music ambientMusic[2]={};
     bool footstepLoaded=false;
-    Sound footstepSounds[4]={};
+    Sound footstepSounds[2]={};
     if (IsAudioDeviceReady()) {
         ambientMusic[0]=LoadMusicStream("ambient.mp3");
         ambientMusic[1]=LoadMusicStream("ambient.mp3");
@@ -758,29 +758,10 @@ int main() {
             SetMusicVolume(ambientMusic[1],0.0f);
             PlayMusicStream(ambientMusic[0]);
         }
-        constexpr int footstepRate=22050;
-        for (int variation=0; variation<4; variation++) {
-            constexpr int frameCount=footstepRate*9/50;
-            short* samples=(short*)calloc(frameCount,sizeof(short));
-            unsigned int seed=0x1A2B3C4Du+(unsigned int)variation*0x9E3779B9u;
-            float filteredNoise=0.0f;
-            for (int i=0;i<frameCount;i++) {
-                seed=(seed*1664525u+1013904223u);
-                float noise=((seed>>16)&0xFFFF)/32767.5f-1.0f;
-                filteredNoise=filteredNoise*0.78f+noise*0.22f;
-                float t=(float)i/footstepRate;
-                float impact=expf(-t*38.0f)*(1.0f-expf(-t*240.0f));
-                float thump=(sinf(2.0f*PI*(72.0f+variation*2.0f)*t)
-                    +0.32f*sinf(2.0f*PI*137.0f*t))*expf(-t*17.0f);
-                float scrape=filteredNoise*expf(-t*32.0f);
-                float sample=thump*0.58f+impact*0.30f+scrape*0.12f;
-                samples[i]=(short)(Clamp(sample,-1.0f,1.0f)*32767.0f);
-            }
-            Wave wave={frameCount,(unsigned int)footstepRate,16,1,samples};
-            footstepSounds[variation]=LoadSoundFromWave(wave);
-            free(samples);
-        }
-        footstepLoaded=footstepSounds[0].frameCount>0;
+        footstepSounds[0]=LoadSound("footstep_1.wav");
+        footstepSounds[1]=LoadSound("footstep_2.wav");
+        footstepLoaded=footstepSounds[0].frameCount>0
+            && footstepSounds[1].frameCount>0;
         SetMasterVolume(1.0f);
     }
 
@@ -1261,7 +1242,7 @@ int main() {
         if (!flying && grounded && moving>0.15f) {
             if (previousFootSin>0.0f && currentFootSin<=0.0f
                 && footstepCooldown<=0.0f && footstepLoaded) {
-                int variation=GetRandomValue(0,3);
+                int variation=GetRandomValue(0,1);
                 SetSoundPitch(footstepSounds[variation],
                     0.96f+(float)GetRandomValue(0,16)*0.01f);
                 SetSoundVolume(footstepSounds[variation],
