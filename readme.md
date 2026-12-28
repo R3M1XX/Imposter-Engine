@@ -13,7 +13,7 @@ Imposter-Engine is a C++ and raylib renderer built around view-dependent imposto
 - Animated foliage and drifting volumetric clouds
 - Distance fog, bloom, lens flare, and always-on camera motion blur
 - Walking, sprinting, jumping, and free flight
-- GPU shadow filtering uses texture gather when supported, with a fallback path
+- Portable GPU shadow filtering (manual gather taps, works on AMD/Intel/NVIDIA)
 - Optional per-pass GPU timing overlay; press **F3** to show or hide it
 
 ## Requirements

@@ -71,7 +71,6 @@ void main(){ vec4 c=texture(texture0,uv)*colDiffuse*col; if(c.a<0.4) discard;
   o=vec4(c.rgb*l,1.0); })";
 
 const char* GROUND_FS = R"(#version 330
-#extension GL_ARB_texture_gather : enable
 in vec3 n; in vec3 wp;
 uniform vec3 cam;
 uniform sampler2D shadowTex, grassAtlas;
@@ -96,27 +95,15 @@ float cloudShadow(vec3 wp,float time){
 float shade(vec3 p,float ref){
   vec2 q=(p.xz-SUN.xz/SUN.y*p.y)/1120.0+0.5;
   vec2 texel=1.0/vec2(textureSize(shadowTex,0));
-  float s=0.0,total=0.0;
-#if defined(GL_ARB_texture_gather)
   vec2 base=(floor(q/texel)+0.5)*texel;
-  const ivec2 offsets[4]=ivec2[4](ivec2(0,0),ivec2(7,0),ivec2(0,7),ivec2(7,7));
-  for(int y=-3;y<=3;y+=2) for(int x=-3;x<=3;x+=2){
-    vec4 raw=textureGatherOffsets(shadowTex,base+vec2(x,y)*texel*7.0,offsets,0);
-    for(int j=0;j<2;j++) for(int i=0;i<2;i++){
-      int tx=x+i, ty=y+j;
-      if(tx>3 || ty>3) continue;
-      float w=exp(-0.22*float(tx*tx+ty*ty));
-      float depth=1000.0-2000.0*raw[i+2*j];
-      s+=w*smoothstep(ref-0.8,ref+0.8,depth); total+=w;
-    }
-  }
-#else
+  float s=0.0,total=0.0;
+  // Plain 7x7 PCF. GLSL 330 has no core textureGather, and AMD's driver
+  // rejects textureGather(Offsets) under GL_ARB_texture_gather in 3.30.
   for(int y=-3;y<=3;y++) for(int x=-3;x<=3;x++){
     float w=exp(-0.22*float(x*x+y*y));
-    float depth=1000.0-2000.0*texture(shadowTex,q+vec2(x,y)*texel*7.0).r;
+    float depth=1000.0-2000.0*texture(shadowTex,base+vec2(x,y)*texel*7.0).r;
     s+=w*smoothstep(ref-0.8,ref+0.8,depth); total+=w;
   }
-#endif
   return s/total;
 }vec3 tileHash(vec2 p){
   vec3 q=fract(vec3(p.xyx)*vec3(0.1031,0.1030,0.0973));
@@ -239,7 +226,6 @@ void main(){
   else if(nearFade<=0.0) gl_Position=vec4(2.0,2.0,2.0,1.0); })";
 
 const char* TREE_FS = R"(#version 330
-#extension GL_ARB_texture_gather : enable
 in vec2 uv0, uv1, uv2, uv3; flat in vec2 tile0, tile1, blend; flat in float bright; flat in float centerD; flat in float sway, baseV, nearFade; in vec3 wp;
 uniform sampler2D shadowTex; uniform float vary, time; uniform int shadowPass;
 const vec3 SUN=normalize(vec3(0.4,0.8,0.3));
@@ -260,15 +246,11 @@ float cloudShadow(vec3 wp,float time){
 }
 float shade(vec3 p,float ref){
   vec2 q=(p.xz-SUN.xz/SUN.y*p.y)/1120.0+0.5;
-#if defined(GL_ARB_texture_gather)
-  vec4 d=1000.0-2000.0*textureGather(shadowTex,q,0);
-  return dot(step(vec4(ref),d),vec4(0.25));
-#else
-  vec2 t=vec2(0.6/8192.0,-0.6/8192.0); float s=0.0;
+  // Manual 2x2 taps instead of textureGather (unsupported in GLSL 330 on AMD).
+  vec2 t=vec2(0.6,-0.6)/vec2(textureSize(shadowTex,0)); float s=0.0;
   s+=step(ref,1000.0-2000.0*texture(shadowTex,q+t.xx).r); s+=step(ref,1000.0-2000.0*texture(shadowTex,q+t.xy).r);
   s+=step(ref,1000.0-2000.0*texture(shadowTex,q+t.yx).r); s+=step(ref,1000.0-2000.0*texture(shadowTex,q+t.yy).r);
   return s*0.25;
-#endif
 }
 uniform sampler2D atlas; uniform vec3 cam; uniform vec2 grid; uniform float cutoff; out vec4 o;
 vec4 view(vec2 uv,vec2 tile){
@@ -313,7 +295,6 @@ void main(){
   gl_Position=mvp*vec4(vertexPosition,1.0);
 })";
 const char* NEAR_FS = R"(#version 330
-#extension GL_ARB_texture_gather : enable
 in vec2 uv; in vec3 normal, world; in vec4 color, lightClip; in float localY;
 uniform sampler2D texture0; uniform vec4 colDiffuse;
 uniform vec3 cam; uniform vec2 span; uniform int isGrass;
@@ -346,17 +327,13 @@ float cloudShadow(vec3 wp,float time){
 }
 float sceneShade(vec3 p,float ref){
   vec2 q=(p.xz-SUN.xz/SUN.y*p.y)/1120.0+0.5;
-#if defined(GL_ARB_texture_gather)
-  vec4 d=1000.0-2000.0*textureGather(shadowTex,q,0);
-  return dot(step(vec4(ref),d),vec4(0.25));
-#else
-  vec2 t=vec2(0.6/8192.0,-0.6/8192.0); float s=0.0;
+  // Manual 2x2 taps instead of textureGather (unsupported in GLSL 330 on AMD).
+  vec2 t=vec2(0.6,-0.6)/vec2(textureSize(shadowTex,0)); float s=0.0;
   s+=step(ref,1000.0-2000.0*texture(shadowTex,q+t.xx).r);
   s+=step(ref,1000.0-2000.0*texture(shadowTex,q+t.xy).r);
   s+=step(ref,1000.0-2000.0*texture(shadowTex,q+t.yx).r);
   s+=step(ref,1000.0-2000.0*texture(shadowTex,q+t.yy).r);
   return s*0.25;
-#endif
 }
 out vec4 o;
 void main(){
@@ -1098,6 +1075,7 @@ int main() {
     rlActiveTextureSlot(0);
 
     struct FlockBird { Vector3 pos,vel; float speed,phase; } flock[11]={};
+    constexpr float birdFlightDuration=20.0f, birdFadeDuration=3.0f;
     bool birdsActive=false; float birdsWait=(float)GetRandomValue(9,20), birdsElapsed=0;
     Vector3 birdsCenter={0,0,0}, birdsDir={1,0,0}, birdsSide={0,0,1}, birdsBaseDir={1,0,0}, birdsBaseSide={0,0,1};
     float previousFootSin=0.0f;
@@ -1311,7 +1289,7 @@ int main() {
                 nextVel[i]=velocity;
             }
             for(int i=0;i<11;i++){flock[i].vel=nextVel[i]; flock[i].pos=Vector3Add(flock[i].pos,Vector3Scale(flock[i].vel,simDt));}
-            if(birdsElapsed>10.0f){birdsActive=false; birdsWait=(float)GetRandomValue(24,48);}
+            if(birdsElapsed>birdFlightDuration){birdsActive=false; birdsWait=(float)GetRandomValue(24,48);}
         }
         int W=GetRenderWidth(), H=GetRenderHeight();
         if (frame.texture.width!=W || frame.texture.height!=H) {
@@ -1421,6 +1399,8 @@ int main() {
         if(birdsActive){
             float fadeT=Clamp((Vector3Distance(eye,birdsCenter)-180.0f)/240.0f,0.0f,1.0f);
             float fade=1.0f-fadeT*fadeT*(3.0f-2.0f*fadeT);
+            float endFadeT=Clamp((birdsElapsed-(birdFlightDuration-birdFadeDuration))/birdFadeDuration,0.0f,1.0f);
+            fade*=1.0f-endFadeT*endFadeT*(3.0f-2.0f*endFadeT);
             unsigned char alpha=(unsigned char)(fade*255.0f);
             auto drawBird=[&](Vector3 p,Vector3 forward,float phase,float opacity){
                 unsigned char a=(unsigned char)(alpha*opacity);
